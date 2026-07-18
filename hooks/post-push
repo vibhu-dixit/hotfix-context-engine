@@ -1,0 +1,64 @@
+#!/usr/bin/env bash
+# ─────────────────────────────────────────────────────────────────────────────
+#  hooks/post-push
+#  Git post-push hook — triggers the Supermemory ingestion pipeline after every
+#  successful `git push`.
+#
+#  INSTALLATION (run once per repo):
+#    cp hooks/post-push /path/to/your/repo/.git/hooks/post-push
+#    chmod +x /path/to/your/repo/.git/hooks/post-push
+#
+#  The hook resolves the project root relative to itself so it can locate the
+#  venv and ingestion handler regardless of where the developer's working tree
+#  lives.
+# ─────────────────────────────────────────────────────────────────────────────
+
+set -euo pipefail
+
+# ── Resolve project root (two levels up: .git/hooks → .git → repo root) ─────
+HOOK_DIR="$(cd "$(dirname "$0")" && pwd)"
+REPO_ROOT="$(cd "$HOOK_DIR/../.." && pwd)"
+
+# ── Locate the engine's source root via HOTFIX_ENGINE_DIR env var or default ─
+ENGINE_DIR="${HOTFIX_ENGINE_DIR:-$(cd "$REPO_ROOT/../hotfix-context-engine" && pwd)}"
+
+# ── Activate virtual environment if present ──────────────────────────────────
+VENV_PYTHON="$ENGINE_DIR/.venv/bin/python"
+if [[ ! -x "$VENV_PYTHON" ]]; then
+    VENV_PYTHON="$ENGINE_DIR/.venv/Scripts/python.exe"   # Windows git-bash path
+fi
+if [[ ! -x "$VENV_PYTHON" ]]; then
+    VENV_PYTHON="$(command -v python3 || command -v python)"
+fi
+
+# ── Load .env if present (export vars for the child process) ─────────────────
+ENV_FILE="$ENGINE_DIR/.env"
+if [[ -f "$ENV_FILE" ]]; then
+    # shellcheck disable=SC2046
+    export $(grep -v '^\s*#' "$ENV_FILE" | grep -v '^\s*$' | xargs)
+fi
+
+# ── Collect refs pushed (stdin: <local-ref> <local-sha1> <remote-ref> <remote-sha1>)
+# We capture the first local SHA so the handler can diff HEAD vs. the previous
+# remote tip. The full stdin is forwarded to the handler via an env var.
+PUSH_REFS=""
+while IFS= read -r line; do
+    PUSH_REFS+="$line"$'\n'
+done
+
+# ── Run the ingestion handler ─────────────────────────────────────────────────
+echo "🔁 hotfix-context-engine: ingesting commit context into Supermemory…"
+
+PUSH_REFS="$PUSH_REFS" \
+REPO_PATH="$REPO_ROOT" \
+"$VENV_PYTHON" "$ENGINE_DIR/ingestion/handler.py"
+
+EXIT_CODE=$?
+if [[ $EXIT_CODE -eq 0 ]]; then
+    echo "✅ hotfix-context-engine: ingestion complete."
+else
+    echo "⚠️  hotfix-context-engine: ingestion failed (exit $EXIT_CODE). Push succeeded — check engine logs." >&2
+fi
+
+# Always exit 0 so a failing ingestion never blocks the push.
+exit 0

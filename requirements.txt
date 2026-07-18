@@ -1,0 +1,25 @@
+# Telemetry-Driven Hot Fix Context Engine
+# Python 3.11+ (including 3.14)
+
+# Web server
+fastapi>=0.111.0
+uvicorn[standard]>=0.30.1
+
+# HTTP client (async)
+httpx>=0.27.0
+
+# Environment variable management
+python-dotenv>=1.0.1
+
+# Sentry webhook payload parsing
+pydantic>=2.9.0
+
+# Google Gemini SDK (new package — replaces deprecated google-generativeai)
+google-genai>=2.8.0
+
+# Slack SDK
+slack-sdk>=3.30.0
+
+# Utility
+tenacity>=8.3.0
+python-slugify>=8.0.4

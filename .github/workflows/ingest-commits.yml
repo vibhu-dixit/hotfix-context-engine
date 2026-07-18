@@ -1,0 +1,117 @@
+# ─────────────────────────────────────────────────────────────────────────────
+#  .github/workflows/ingest-commits.yml
+#
+#  Automated Git Ingestion Pipeline
+#  Triggers on every push to main/master and on merged pull requests.
+#  Installs the hotfix-context-engine dependencies and runs the ingestion
+#  handler to push new commit context into Supermemory.
+#
+#  Required GitHub Secrets (Settings → Secrets and variables → Actions):
+#    SUPERMEMORY_API_KEY          — Supermemory bearer token
+#    SUPERMEMORY_CONTAINER_TAG    — project namespace (e.g. "my-api-service")
+#
+#  Optional secrets (leave empty to skip the associated feature):
+#    GEMINI_API_KEY
+#    SENTRY_WEBHOOK_SECRET
+#    SLACK_WEBHOOK_URL
+#    DISCORD_WEBHOOK_URL
+# ─────────────────────────────────────────────────────────────────────────────
+
+name: Ingest Commits → Supermemory
+
+on:
+  push:
+    branches:
+      - main
+      - master
+  pull_request:
+    types:
+      - closed   # fires on both merged and unmerged closes; we filter below
+
+# Prevent concurrent ingestion runs on the same ref to avoid duplicate memories.
+concurrency:
+  group: ingest-${{ github.ref }}
+  cancel-in-progress: false   # let the current run finish; queue the next
+
+jobs:
+  ingest:
+    name: Ingest git context into Supermemory
+    # For PRs: only run when the PR was actually merged.
+    if: >
+      github.event_name == 'push' ||
+      (github.event_name == 'pull_request' && github.event.pull_request.merged == true)
+
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      # ── 1. Checkout with full history ────────────────────────────────────────
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0   # full history required for accurate diff ranges
+
+      # ── 2. Set up Python ─────────────────────────────────────────────────────
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      # ── 3. Install the engine from the repo root ─────────────────────────────
+      #       The workflow assumes hotfix-context-engine lives at the repo root.
+      #       If it lives in a subdirectory, set ENGINE_DIR accordingly.
+      - name: Install dependencies
+        run: pip install --quiet -r requirements.txt
+        working-directory: ${{ github.workspace }}
+
+      # ── 4. Determine commit range ─────────────────────────────────────────────
+      #       • push event   → before..after SHAs provided by GitHub
+      #       • PR merge     → base SHA..merge commit SHA
+      - name: Resolve commit range
+        id: range
+        run: |
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            BASE="${{ github.event.pull_request.base.sha }}"
+            HEAD="${{ github.event.pull_request.merge_commit_sha }}"
+            echo "range=${BASE}..${HEAD}" >> "$GITHUB_OUTPUT"
+            echo "📦 PR merge range: ${BASE}..${HEAD}"
+          else
+            BEFORE="${{ github.event.before }}"
+            AFTER="${{ github.event.after }}"
+            # Handle a brand-new branch push (before == 0000...)
+            if [ "$BEFORE" = "0000000000000000000000000000000000000000" ]; then
+              echo "range=${AFTER}~1..${AFTER}" >> "$GITHUB_OUTPUT"
+              echo "📦 New branch push range: ${AFTER}~1..${AFTER}"
+            else
+              echo "range=${BEFORE}..${AFTER}" >> "$GITHUB_OUTPUT"
+              echo "📦 Push range: ${BEFORE}..${AFTER}"
+            fi
+          fi
+
+      # ── 5. Run the ingestion handler ──────────────────────────────────────────
+      - name: Ingest commits into Supermemory
+        env:
+          SUPERMEMORY_API_KEY: ${{ secrets.SUPERMEMORY_API_KEY }}
+          SUPERMEMORY_CONTAINER_TAG: ${{ secrets.SUPERMEMORY_CONTAINER_TAG }}
+          REPO_PATH: ${{ github.workspace }}
+        run: |
+          python -m ingestion.handler \
+            --repo "$REPO_PATH" \
+            --since "${{ steps.range.outputs.range }}" \
+            --container "$SUPERMEMORY_CONTAINER_TAG"
+        working-directory: ${{ github.workspace }}
+
+      # ── 6. Summary ───────────────────────────────────────────────────────────
+      - name: Write job summary
+        if: always()
+        run: |
+          echo "## 🧠 Supermemory Ingestion Summary" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "| Field        | Value |" >> "$GITHUB_STEP_SUMMARY"
+          echo "|--------------|-------|" >> "$GITHUB_STEP_SUMMARY"
+          echo "| Trigger      | \`${{ github.event_name }}\` |" >> "$GITHUB_STEP_SUMMARY"
+          echo "| Branch       | \`${{ github.ref_name }}\` |" >> "$GITHUB_STEP_SUMMARY"
+          echo "| Commit range | \`${{ steps.range.outputs.range }}\` |" >> "$GITHUB_STEP_SUMMARY"
+          echo "| Container    | \`${{ secrets.SUPERMEMORY_CONTAINER_TAG }}\` |" >> "$GITHUB_STEP_SUMMARY"
+          echo "| Status       | ${{ job.status }} |" >> "$GITHUB_STEP_SUMMARY"
